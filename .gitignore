@@ -28,6 +28,8 @@ weights/*
 
 .codex-presentation-build/
 .codex-finalizer/
+.chart-data-*/
+/$null
 
 
 .test-*/

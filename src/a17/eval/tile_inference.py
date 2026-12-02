@@ -65,6 +65,41 @@ def _box_iou(first: list[float], second: list[float]) -> float:
     return inter / union if union > 0 else 0.0
 
 
+def _mask_origin(record: dict) -> tuple[int, int]:
+    origin = record.get("mask_origin") or (0, 0)
+    return int(origin[0]), int(origin[1])
+
+
+def _global_mask_roi(
+    record: dict,
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+) -> np.ndarray:
+    """Extract a mask ROI in global image coordinates without expanding it."""
+    mask = record["mask"]
+    origin_x, origin_y = _mask_origin(record)
+    mask_height, mask_width = mask.shape[:2]
+    local_x1 = max(0, x1 - origin_x)
+    local_y1 = max(0, y1 - origin_y)
+    local_x2 = min(mask_width, x2 - origin_x)
+    local_y2 = min(mask_height, y2 - origin_y)
+    output = np.zeros((y2 - y1, x2 - x1), dtype=bool)
+    if local_x1 >= local_x2 or local_y1 >= local_y2:
+        return output
+
+    global_x1 = max(x1, origin_x + local_x1)
+    global_y1 = max(y1, origin_y + local_y1)
+    global_x2 = min(x2, origin_x + local_x2)
+    global_y2 = min(y2, origin_y + local_y2)
+    output[
+        global_y1 - y1 : global_y2 - y1,
+        global_x1 - x1 : global_x2 - x1,
+    ] = mask[local_y1:local_y2, local_x1:local_x2] > 0
+    return output
+
+
 def _mask_overlap_ratio(first: dict, second: dict) -> float:
     """Return intersection divided by the smaller mask area."""
     first_mask = first.get("mask")
@@ -74,20 +109,21 @@ def _mask_overlap_ratio(first: dict, second: dict) -> float:
     if first_mask is None or second_mask is None or not first_box or not second_box:
         return 0.0
 
-    height, width = first_mask.shape[:2]
     x1 = max(0, int(np.floor(max(first_box[0], second_box[0]))))
     y1 = max(0, int(np.floor(max(first_box[1], second_box[1]))))
-    x2 = min(width, int(np.ceil(min(first_box[2], second_box[2]))))
-    y2 = min(height, int(np.ceil(min(first_box[3], second_box[3]))))
+    x2 = int(np.ceil(min(first_box[2], second_box[2])))
+    y2 = int(np.ceil(min(first_box[3], second_box[3])))
     if x1 >= x2 or y1 >= y2:
         return 0.0
 
-    first_roi = first_mask[y1:y2, x1:x2] > 0
-    second_roi = second_mask[y1:y2, x1:x2] > 0
+    first_roi = _global_mask_roi(first, x1, y1, x2, y2)
+    second_roi = _global_mask_roi(second, x1, y1, x2, y2)
     intersection = int(np.count_nonzero(first_roi & second_roi))
     if intersection == 0:
         return 0.0
-    smaller_area = min(int(np.count_nonzero(first_mask)), int(np.count_nonzero(second_mask)))
+    first_area = int(first.get("mask_area_px") or np.count_nonzero(first_mask))
+    second_area = int(second.get("mask_area_px") or np.count_nonzero(second_mask))
+    smaller_area = min(first_area, second_area)
     return intersection / smaller_area if smaller_area else 0.0
 
 
@@ -143,16 +179,15 @@ def _nearest_mask_points(
     if _bbox_gap(first_box, second_box) > max_gap:
         return None
 
-    height, width = first_mask.shape[:2]
     x1 = max(0, int(np.floor(min(first_box[0], second_box[0]))))
     y1 = max(0, int(np.floor(min(first_box[1], second_box[1]))))
-    x2 = min(width, int(np.ceil(max(first_box[2], second_box[2]))))
-    y2 = min(height, int(np.ceil(max(first_box[3], second_box[3]))))
+    x2 = int(np.ceil(max(first_box[2], second_box[2])))
+    y2 = int(np.ceil(max(first_box[3], second_box[3])))
     if x1 >= x2 or y1 >= y2:
         return None
 
-    first_roi = first_mask[y1:y2, x1:x2] > 0
-    second_roi = second_mask[y1:y2, x1:x2] > 0
+    first_roi = _global_mask_roi(first, x1, y1, x2, y2)
+    second_roi = _global_mask_roi(second, x1, y1, x2, y2)
     if not first_roi.any() or not second_roi.any():
         return None
 
@@ -256,6 +291,219 @@ def _nms_records(records: list[dict], iou_threshold: float = 0.5) -> list[dict]:
     return kept
 
 
+def _rust_pixels(image: np.ndarray, region_mask: np.ndarray) -> np.ndarray:
+    """Return orange/brown pixels commonly produced by corroded exposed rebar."""
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    blue, green, red = cv2.split(image)
+    hue, saturation, value = cv2.split(hsv)
+    rust = (
+        (hue >= 5)
+        & (hue <= 30)
+        & (saturation >= 65)
+        & (value >= 40)
+        & (red > green * 1.08)
+        & (green > blue * 1.08)
+    )
+    return (rust & region_mask).astype(np.uint8)
+
+
+def refine_rebar_edge_cracks(
+    records: list[dict],
+    image: np.ndarray,
+    min_spalling_overlap: float = 0.65,
+    min_rebar_context_overlap: float = 0.50,
+    min_rust_overlap: float = 0.08,
+    min_rebar_length_px: int = 80,
+    min_rebar_area_px: int = 200,
+) -> list[dict]:
+    """Treat crack-like boundaries inside a spalled, exposed-rebar region as rebar.
+
+    The model sometimes paints the upper or lower edge of a corroded bar as a
+    long crack. Reclassification requires three independent signals: the
+    crack is contained by spalling, an exposed-rebar instance belongs to the
+    same spalling region, and orange/brown rust pixels coincide with the
+    crack. Color components are then expanded along the rebar direction so
+    the complete visible bar is reported as ``exposed_rebar``.
+    """
+    if not records or image is None:
+        return records
+    if image.ndim == 2:
+        image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+
+    spalling_indices = [
+        index
+        for index, record in enumerate(records)
+        if record.get("class_key") == "spalling" and record.get("mask") is not None
+    ]
+    rebar_indices = [
+        index
+        for index, record in enumerate(records)
+        if record.get("class_key") == "exposed_rebar" and record.get("mask") is not None
+    ]
+    crack_indices = [
+        index
+        for index, record in enumerate(records)
+        if record.get("class_key") == "crack" and record.get("mask") is not None
+    ]
+    if not spalling_indices or not rebar_indices or not crack_indices:
+        return records
+
+    consumed: set[int] = set()
+    additions: list[dict] = []
+    for spalling_index in spalling_indices:
+        spalling = records[spalling_index]
+        spalling_mask = np.asarray(spalling["mask"]) > 0
+        height, width = spalling_mask.shape[:2]
+        origin_x, origin_y = _mask_origin(spalling)
+        if origin_x < 0 or origin_y < 0:
+            continue
+        if origin_y + height > image.shape[0] or origin_x + width > image.shape[1]:
+            continue
+
+        rebar_members = [
+            index
+            for index in rebar_indices
+            if index not in consumed
+            if _mask_overlap_ratio(records[index], spalling) >= min_rebar_context_overlap
+        ]
+        if not rebar_members:
+            continue
+        crack_members = [
+            index
+            for index in crack_indices
+            if index not in consumed
+            if _mask_overlap_ratio(records[index], spalling) >= min_spalling_overlap
+        ]
+        if not crack_members:
+            continue
+
+        image_roi = image[origin_y : origin_y + height, origin_x : origin_x + width]
+        rust = _rust_pixels(image_roi, spalling_mask)
+        open_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        rust = cv2.morphologyEx(rust, cv2.MORPH_OPEN, open_kernel)
+
+        local_cracks = {
+            index: _global_mask_roi(
+                records[index],
+                origin_x,
+                origin_y,
+                origin_x + width,
+                origin_y + height,
+            )
+            for index in crack_members
+        }
+        qualified_cracks = [
+            index
+            for index, local_mask in local_cracks.items()
+            if int(np.count_nonzero(local_mask)) > 0
+            and int(np.count_nonzero(rust & local_mask))
+            / int(np.count_nonzero(local_mask))
+            >= min_rust_overlap
+        ]
+        if not qualified_cracks:
+            continue
+
+        # Close small rust holes and gaps along the bar. The horizontal
+        # kernel intentionally preserves the bar thickness while connecting
+        # its mottled corrosion texture. A complementary vertical pass also
+        # supports vertical bars.
+        close_width = max(5, int(round(max(width, height) * 0.01)))
+        if close_width % 2 == 0:
+            close_width += 1
+        horizontal = cv2.morphologyEx(
+            rust,
+            cv2.MORPH_CLOSE,
+            cv2.getStructuringElement(cv2.MORPH_RECT, (close_width, 5)),
+        )
+        vertical = cv2.morphologyEx(
+            rust,
+            cv2.MORPH_CLOSE,
+            cv2.getStructuringElement(cv2.MORPH_RECT, (5, close_width)),
+        )
+        qualified_mask = np.zeros_like(rust)
+        for index in qualified_cracks:
+            qualified_mask |= local_cracks[index].astype(np.uint8)
+
+        refined = np.zeros_like(rust)
+        for candidate in (horizontal, vertical):
+            count, labels, stats, _ = cv2.connectedComponentsWithStats(
+                candidate,
+                connectivity=8,
+            )
+            for component_id in range(1, count):
+                x, y, component_width, component_height, area = [
+                    int(value) for value in stats[component_id]
+                ]
+                long_side = max(component_width, component_height)
+                short_side = max(1, min(component_width, component_height))
+                component = labels == component_id
+                if (
+                    area < min_rebar_area_px
+                    or long_side < min_rebar_length_px
+                    or long_side < 3 * short_side
+                    or not np.any(component & (qualified_mask > 0))
+                ):
+                    continue
+                refined[component] = 1
+
+        # Keep the complete false-crack footprint and all rebar masks already
+        # associated with this spalling region, producing one consolidated
+        # exposed-rebar instance rather than leaving red edge fragments.
+        refined |= qualified_mask
+        for index in rebar_members:
+            refined |= _global_mask_roi(
+                records[index],
+                origin_x,
+                origin_y,
+                origin_x + width,
+                origin_y + height,
+            ).astype(np.uint8)
+        if int(np.count_nonzero(refined)) < min_rebar_area_px:
+            continue
+
+        local_bbox = _bbox_from_mask(refined)
+        if local_bbox is None:
+            continue
+        confidence = max(
+            [
+                float(records[index].get("confidence", 0.0))
+                for index in rebar_members + qualified_cracks
+            ]
+        )
+        additions.append(
+            {
+                "class_key": "exposed_rebar",
+                "confidence": round(confidence, 4),
+                "bbox_xyxy": [
+                    round(local_bbox[0] + origin_x, 2),
+                    round(local_bbox[1] + origin_y, 2),
+                    round(local_bbox[2] + origin_x, 2),
+                    round(local_bbox[3] + origin_y, 2),
+                ],
+                "mask": refined,
+                "mask_origin": [origin_x, origin_y],
+                "mask_area_px": int(np.count_nonzero(refined)),
+                "source_count": 1 + len(rebar_members) + len(qualified_cracks),
+                "bridge_count": 0,
+                "postprocess_rule": "spalling_rebar_edge",
+                "reclassified_crack_count": len(qualified_cracks),
+            }
+        )
+        consumed.update(rebar_members)
+        consumed.update(qualified_cracks)
+
+    if not additions:
+        return records
+    result = [
+        record
+        for index, record in enumerate(records)
+        if index not in consumed
+    ]
+    result.extend(additions)
+    result.sort(key=lambda item: float(item.get("confidence", 0.0)), reverse=True)
+    return result
+
+
 def stitch_mask_records(
     records: list[dict],
     min_overlap: float = 0.03,
@@ -327,12 +575,51 @@ def stitch_mask_records(
     for index in range(len(ordered)):
         members_by_root[find(index)].append(index)
 
+    use_local_masks = all("mask_origin" in member for member in ordered)
     stitched: list[dict] = []
     for member_indices in members_by_root.values():
         members = [ordered[index] for index in member_indices]
-        mask = np.zeros_like(members[0]["mask"], dtype=np.uint8)
+        mask_origin = (0, 0)
+        if use_local_masks:
+            x1 = min(
+                min(int(np.floor(member["bbox_xyxy"][0])), _mask_origin(member)[0])
+                for member in members
+            )
+            y1 = min(
+                min(int(np.floor(member["bbox_xyxy"][1])), _mask_origin(member)[1])
+                for member in members
+            )
+            x2 = max(
+                max(
+                    int(np.ceil(member["bbox_xyxy"][2])),
+                    _mask_origin(member)[0] + member["mask"].shape[1],
+                )
+                for member in members
+            )
+            y2 = max(
+                max(
+                    int(np.ceil(member["bbox_xyxy"][3])),
+                    _mask_origin(member)[1] + member["mask"].shape[0],
+                )
+                for member in members
+            )
+            mask_origin = (max(0, x1), max(0, y1))
+            mask = np.zeros((y2 - mask_origin[1], x2 - mask_origin[0]), dtype=np.uint8)
+        else:
+            mask = np.zeros_like(members[0]["mask"], dtype=np.uint8)
+
         for member in members:
-            mask[member["mask"] > 0] = 1
+            if use_local_masks:
+                member_x, member_y = _mask_origin(member)
+                target_x = member_x - mask_origin[0]
+                target_y = member_y - mask_origin[1]
+                member_height, member_width = member["mask"].shape[:2]
+                mask[
+                    target_y : target_y + member_height,
+                    target_x : target_x + member_width,
+                ] |= (member["mask"] > 0).astype(np.uint8)
+            else:
+                mask[member["mask"] > 0] = 1
 
         member_set = set(member_indices)
         bridge_count = 0
@@ -343,28 +630,43 @@ def stitch_mask_records(
                     first_point[1] - second_point[1],
                 ))
                 if gap > 1.5:
-                    cv2.line(mask, first_point, second_point, 1, thickness=2)
+                    first_local = (
+                        first_point[0] - mask_origin[0],
+                        first_point[1] - mask_origin[1],
+                    )
+                    second_local = (
+                        second_point[0] - mask_origin[0],
+                        second_point[1] - mask_origin[1],
+                    )
+                    cv2.line(mask, first_local, second_local, 1, thickness=2)
                     bridge_count += 1
 
         mask = _keep_large_components(mask, min_area_px)
         if members[0]["class_key"] == "crack":
             mask, component_bridge_count = _bridge_mask_components(mask, bridge_px)
             bridge_count += component_bridge_count
-        bbox = _bbox_from_mask(mask)
-        if bbox is None:
+        local_bbox = _bbox_from_mask(mask)
+        if local_bbox is None:
             continue
+        bbox = [
+            local_bbox[0] + mask_origin[0],
+            local_bbox[1] + mask_origin[1],
+            local_bbox[2] + mask_origin[0],
+            local_bbox[3] + mask_origin[1],
+        ]
         confidence = max(float(member.get("confidence", 0.0)) for member in members)
-        stitched.append(
-            {
-                "class_key": members[0]["class_key"],
-                "confidence": round(confidence, 4),
-                "bbox_xyxy": [round(value, 2) for value in bbox],
-                "mask": mask,
-                "mask_area_px": int(np.count_nonzero(mask)),
-                "source_count": len(members),
-                "bridge_count": bridge_count,
-            }
-        )
+        stitched_record = {
+            "class_key": members[0]["class_key"],
+            "confidence": round(confidence, 4),
+            "bbox_xyxy": [round(value, 2) for value in bbox],
+            "mask": mask,
+            "mask_area_px": int(np.count_nonzero(mask)),
+            "source_count": len(members),
+            "bridge_count": bridge_count,
+        }
+        if use_local_masks:
+            stitched_record["mask_origin"] = list(mask_origin)
+        stitched.append(stitched_record)
     stitched.sort(key=lambda item: float(item["confidence"]), reverse=True)
     return stitched
 
@@ -479,6 +781,7 @@ def predict_tiled(
     )
     if not stitch and records and records[0].get("mask") is None:
         records = _nms_records(records, iou_threshold=0.7)
+    records = refine_rebar_edge_cracks(records, image)
 
     if masks_dir is not None:
         masks_dir.mkdir(parents=True, exist_ok=True)
@@ -502,6 +805,8 @@ def predict_tiled(
                     {
                         "length_mm": round(quant.length_mm, 3),
                         "length_px": round(quant.length_px, 2),
+                        "total_centerline_px": round(quant.total_centerline_px, 2),
+                        "branch_length_px": round(quant.branch_length_px, 2),
                         "width_mm_p95": round(quant.width_mm_p95, 3),
                         "width_mm_max": round(quant.width_mm_max, 3),
                         "area_mm2": round(quant.area_mm2, 3),
@@ -509,7 +814,8 @@ def predict_tiled(
                         "connected_components": quant.connected_components,
                         "endpoints": quant.endpoints,
                         "branch_points": quant.branch_points,
-                        "quantification_version": "V1",
+                        "quantification_version": "V2",
+                        "length_method": "longest-centreline-path",
                         "scale_mm_per_pixel": scale,
                     }
                 )

@@ -90,6 +90,31 @@
 | spalling | 0.177 | 0.0736 |
 | exposed_rebar | 0.266 | 0.0932 |
 
+## 分割 v6 长尾微调（imgsz=1024, 20 epochs）
+
+模型：`runs/segment/outputs/train/dacl_seg_finetune_v6_long/weights/last.pt`
+
+部署文件：`weights/a17_seg_v3_frozen.pt`
+
+起点：`weights/a17_seg_v2_frozen.pt`
+
+| 指标 | v2 冻结模型 | v6 last | 变化 |
+|---|---:|---:|---:|
+| box mAP50 | 0.23555 | 0.23943 | +0.00388 |
+| box mAP50-95 | 0.12121 | 0.12311 | +0.00190 |
+| mask mAP50 | 0.18195 | 0.18358 | +0.00163 |
+| mask mAP50-95 | 0.06951 | 0.07074 | +0.00122 |
+
+分类 Mask mAP50：
+
+| 类别 | v2 冻结模型 | v6 last |
+|---|---:|---:|
+| crack | 0.0720 | 0.0724 |
+| spalling | 0.1870 | 0.1880 |
+| exposed_rebar | 0.2870 | 0.2900 |
+
+训练设置、权重校验和结果边界见 `docs/training_v6.md`。
+
 ## 说明
 
 - mask mAP50 即 mask IoU 阈值为 0.5 时的平均精度，是分割评估的标准口径。

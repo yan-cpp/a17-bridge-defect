@@ -4,8 +4,10 @@ import argparse
 import json
 from pathlib import Path
 
+from .calibrate import CalibrationError, resolve_measurement_scale
 from .config import ConfigError, load_config, project_paths, validate_config
 from .environment import environment_report, missing_required_ml_packages, report_as_json
+from .eval.multi_image_stitch import StitchError
 from .schemas import DefectInstance, ImageResult, SchemaError, Timing
 from .quantify import quantify_mask_file
 
@@ -80,13 +82,23 @@ def command_smoke(args: argparse.Namespace) -> int:
 
 def command_quantify_mask(args: argparse.Namespace) -> int:
     from .quantify import quantify_mask_file
-    result = quantify_mask_file(Path(args.mask), args.scale)
-    print(json.dumps(result.__dict__, ensure_ascii=False, indent=2))
+
+    calibration_file = Path(args.calibration) if args.calibration else None
+    scale, metadata = resolve_measurement_scale(args.scale, calibration_file)
+    if scale is None:
+        raise CalibrationError("Provide --scale or --calibration.")
+    result = quantify_mask_file(Path(args.mask), scale)
+    payload = result.__dict__
+    if metadata:
+        payload.update(metadata)
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
     return 0
 
 
 def command_predict_seg(args: argparse.Namespace) -> int:
     from .eval.predict_seg import run
+    calibration_file = Path(args.calibration) if args.calibration else None
+    scale, metadata = resolve_measurement_scale(args.scale, calibration_file)
     return run(
         Path(args.model),
         Path(args.source),
@@ -95,12 +107,82 @@ def command_predict_seg(args: argparse.Namespace) -> int:
         args.conf,
         args.iou,
         args.device,
-        args.scale,
+        scale,
         args.tile,
         args.overlap,
         not args.no_stitch,
         args.half,
+        calibration_metadata=metadata,
     )
+
+
+def command_predict_video(args: argparse.Namespace) -> int:
+    from .eval.predict_video import run
+    calibration_file = Path(args.calibration) if args.calibration else None
+    scale, metadata = resolve_measurement_scale(args.scale, calibration_file)
+    run(
+        Path(args.model),
+        Path(args.source),
+        Path(args.output),
+        output_video=Path(args.output_video) if args.output_video else None,
+        frame_stride=args.frame_stride,
+        max_frames=args.max_frames,
+        imgsz=args.imgsz,
+        confidence=args.conf,
+        iou=args.iou,
+        tile=args.tile,
+        overlap=args.overlap,
+        batch_size=args.batch_size,
+        workers=args.workers,
+        scale=scale,
+        calibration_metadata=metadata,
+        device=args.device,
+        half=args.half,
+    )
+    return 0
+
+
+def command_stitch_predict(args: argparse.Namespace) -> int:
+    from .eval.multi_image_stitch import run
+
+    calibration_file = Path(args.calibration) if args.calibration else None
+    scale, metadata = resolve_measurement_scale(args.scale, calibration_file)
+    result = run(
+        Path(args.model),
+        args.source,
+        Path(args.output),
+        tile=args.tile,
+        overlap=args.overlap,
+        imgsz=args.imgsz,
+        confidence=args.conf,
+        iou=args.iou,
+        batch_size=args.batch_size,
+        workers=args.workers,
+        scale=scale,
+        device=args.device,
+        half=args.half,
+        calibration_metadata=metadata,
+        max_dimension=args.max_dimension,
+        ratio_test=args.ratio_test,
+        ransac_px=args.ransac_px,
+        min_inliers=args.min_inliers,
+        feather_px=args.feather_px,
+        max_canvas_megapixels=args.max_canvas_megapixels,
+    )
+    print(
+        json.dumps(
+            {
+                "status": result["status"],
+                "panorama": result["stitch"]["panorama_path"],
+                "annotated": result["inference"]["annotated_path"],
+                "detections": result["inference"]["detection_count"],
+                "class_counts": result["inference"]["class_counts"],
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -120,7 +202,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     quantify_parser = subparsers.add_parser("quantify-mask", help="Quantify crack length/width from a binary mask")
     quantify_parser.add_argument("--mask", required=True)
-    quantify_parser.add_argument("--scale", type=float, required=True)
+    quantify_parser.add_argument("--scale", type=float, default=None)
+    quantify_parser.add_argument(
+        "--calibration",
+        default=None,
+        help="Calibration V2 JSON; used when --scale is omitted.",
+    )
     quantify_parser.set_defaults(func=command_quantify_mask)
 
     predict_seg_parser = subparsers.add_parser("predict-seg", help="Segment images and export masks and JSON")
@@ -132,11 +219,83 @@ def build_parser() -> argparse.ArgumentParser:
     predict_seg_parser.add_argument("--iou", type=float, default=0.5)
     predict_seg_parser.add_argument("--device", default="0")
     predict_seg_parser.add_argument("--scale", type=float, default=None)
+    predict_seg_parser.add_argument(
+        "--calibration",
+        default=None,
+        help="Calibration V2 JSON; used when --scale is omitted.",
+    )
     predict_seg_parser.add_argument("--tile", type=int, default=1024)
     predict_seg_parser.add_argument("--overlap", type=int, default=128)
     predict_seg_parser.add_argument("--no-stitch", action="store_true")
     predict_seg_parser.add_argument("--half", action="store_true")
     predict_seg_parser.set_defaults(func=command_predict_seg)
+
+    predict_video_parser = subparsers.add_parser(
+        "predict-video",
+        help="Segment video frames and export an annotated video and JSONL",
+    )
+    predict_video_parser.add_argument("--model", required=True)
+    predict_video_parser.add_argument("--source", required=True)
+    predict_video_parser.add_argument("--output", default="outputs/predict_video")
+    predict_video_parser.add_argument("--output-video", default=None)
+    predict_video_parser.add_argument("--frame-stride", type=int, default=1)
+    predict_video_parser.add_argument(
+        "--max-frames",
+        type=int,
+        default=0,
+        help="Maximum number of sampled frames; 0 processes the full video.",
+    )
+    predict_video_parser.add_argument("--imgsz", type=int, default=1024)
+    predict_video_parser.add_argument("--conf", type=float, default=0.10)
+    predict_video_parser.add_argument("--iou", type=float, default=0.5)
+    predict_video_parser.add_argument("--tile", type=int, default=1024)
+    predict_video_parser.add_argument("--overlap", type=int, default=128)
+    predict_video_parser.add_argument("--batch-size", type=int, default=4)
+    predict_video_parser.add_argument("--workers", type=int, default=1)
+    predict_video_parser.add_argument("--scale", type=float, default=None)
+    predict_video_parser.add_argument(
+        "--calibration",
+        default=None,
+        help="Calibration V2 JSON; used when --scale is omitted.",
+    )
+    predict_video_parser.add_argument("--device", default="0")
+    predict_video_parser.add_argument("--half", action="store_true")
+    predict_video_parser.set_defaults(func=command_predict_video)
+
+    stitch_parser = subparsers.add_parser(
+        "stitch-predict",
+        help="Stitch overlapping photos and detect defects on the panorama",
+    )
+    stitch_parser.add_argument("--model", required=True)
+    stitch_parser.add_argument(
+        "--source",
+        nargs="+",
+        required=True,
+        help="Two or more overlapping images, a folder, or a glob expression.",
+    )
+    stitch_parser.add_argument("--output", default="outputs/stitch_predict")
+    stitch_parser.add_argument("--tile", type=int, default=1024)
+    stitch_parser.add_argument("--overlap", type=int, default=128)
+    stitch_parser.add_argument("--imgsz", type=int, default=1024)
+    stitch_parser.add_argument("--conf", type=float, default=0.10)
+    stitch_parser.add_argument("--iou", type=float, default=0.5)
+    stitch_parser.add_argument("--batch-size", type=int, default=4)
+    stitch_parser.add_argument("--workers", type=int, default=1)
+    stitch_parser.add_argument("--scale", type=float, default=None)
+    stitch_parser.add_argument(
+        "--calibration",
+        default=None,
+        help="Calibration V2 JSON; used when --scale is omitted.",
+    )
+    stitch_parser.add_argument("--device", default="0")
+    stitch_parser.add_argument("--half", action="store_true")
+    stitch_parser.add_argument("--max-dimension", type=int, default=1600)
+    stitch_parser.add_argument("--ratio-test", type=float, default=0.75)
+    stitch_parser.add_argument("--ransac-px", type=float, default=3.0)
+    stitch_parser.add_argument("--min-inliers", type=int, default=12)
+    stitch_parser.add_argument("--feather-px", type=int, default=32)
+    stitch_parser.add_argument("--max-canvas-megapixels", type=float, default=120.0)
+    stitch_parser.set_defaults(func=command_stitch_predict)
 
     return parser
 
@@ -146,6 +305,6 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (ConfigError, SchemaError) as exc:
+    except (CalibrationError, ConfigError, SchemaError, StitchError) as exc:
         parser.exit(status=2, message=f"error: {exc}\n")
     return 0

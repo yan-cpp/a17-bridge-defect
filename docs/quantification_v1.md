@@ -14,19 +14,24 @@ src/a17/quantification_v1.py
 2. 可选形态学闭运算
 3. Mask 骨架化
 4. 端点和分叉点统计
-5. 中心线长度计算
+5. 最长中心线路径计算
 6. P95 宽度、最大宽度和面积计算
 7. 毫米单位转换
 
 ## 长度算法
 
-骨架按 8 邻接图统计无向边：
+骨架按 8 邻接图建立加权无向图：
 
 ```text
 水平/垂直边 = 1 px
 对角边 = sqrt(2) px
+主路径长度 = 每个连通域端点间最长测地路径
+length_px = 各连通域主路径长度之和
 length_mm = length_px * mm_per_pixel
 ```
+
+分叉处不会把所有支路直接累加；完整中心线边长为
+`total_centerline_px`，其与主路径的差值为 `branch_length_px`。
 
 ## 宽度算法
 
@@ -58,4 +63,5 @@ python -m a17.quantification_v1 `
 
 ## 标定说明
 
-`mm_per_pixel` 必须来自实际标定文件。没有标定时只能使用像素指标，不能把毫米结果当作真实尺寸。
+`mm_per_pixel` 必须来自实际标定文件。推荐通过 `a17 quantify-mask --calibration ...`
+读取标定；没有标定时只能使用像素指标，不能把毫米结果当作真实尺寸。

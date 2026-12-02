@@ -76,6 +76,7 @@
 - [x] 实现实例后处理与物理量化模块：src/a17/quantify.py。
 - [x] 实现分割预测导出脚本：src/a17/eval/predict_seg.py。
 - [x] 注册 CLI 命令 quantify-mask 和 predict-seg。
+- [x] 实现裂缝主中心线最长路径测长、标定文件加载和测量来源/临时状态输出。
 
 ## In Progress Week 8 (boundary loss + full GYU detection)
 
@@ -92,7 +93,21 @@
 - [x] 实现 TensorRT/ONNX 导出脚本：src/a17/deploy.py。
 - [x] 实现本地 Demo 服务器：src/a17/demo_server.py。
 
+## Completed 2026-11-04 (segmentation v6 fine-tuning)
+
+- [x] 从 `weights/a17_seg_v2_frozen.pt` 继续训练 20 epochs。
+- [x] 训练和验证集分别使用 7113 / 979 张图像，输入尺寸 1024。
+- [x] 同口径评估后生成新部署权重：`weights/a17_seg_v3_frozen.pt`。
+- [x] Mask mAP50 从 0.18195 提升到 0.18358，Mask mAP50-95 从 0.06951 提升到 0.07074。
+- [x] 记录训练设置、指标、权重哈希和验证边界：`docs/training_v6.md`。
+
 ## Remaining
 
 - [x] 用边界模型做一次完整 4K 图片端到端性能验证（切块 + TensorRT）。
-- [ ] 根据性能结果继续优化到 200ms 指标；当前 RTX 5060 Laptop GPU 的静态 TensorRT batch=4 P50 为 1448.55 ms。
+- [x] 优化 4K 批处理、局部掩膜拼接和 ROI 输出；最终复核中推理与拼接 P50 111.26 ms，含量化和掩膜落盘 P50 176.53 ms、P95 182.64 ms。
+- [x] 完成切片参数矩阵：`tile=1024, overlap=128` 在 4 张高分辨率验证图上保持 F1=1.0；更大 tile 的 F1 降至 0.19 以下。
+- [x] 找到 CC BY 4.0 的 Kansas 无人机桥梁巡检图像与视频数据，并记录下载和许可证信息。
+- [x] 实现视频逐帧检测/分割、跨帧 IoU 跟踪、标注视频、JSONL 和轨迹汇总。
+- [x] Demo 支持视频上传、区间读取和结果视频播放。
+- [ ] 在完整 4K 验证集和独立部署机器上复测 P50/P95 分布。
+- [ ] 从 Kansas 原始巡检视频中抽取代表性帧并人工标注，建立独立视频测试集。

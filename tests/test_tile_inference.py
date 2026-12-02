@@ -9,7 +9,12 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from a17.eval.tile_inference import predict_tiled, stitch_mask_records, tile_crops  # noqa: E402
+from a17.eval.tile_inference import (  # noqa: E402
+    predict_tiled,
+    refine_rebar_edge_cracks,
+    stitch_mask_records,
+    tile_crops,
+)
 
 
 class _Array:
@@ -181,6 +186,97 @@ class TileInferenceTests(unittest.TestCase):
             bridge_min_confidence=0.2,
         )
         self.assertEqual(len(merged), 2)
+
+    def test_localized_tile_masks_are_stitched_without_full_canvas(self) -> None:
+        first = np.zeros((20, 40), dtype=np.uint8)
+        second = np.zeros((20, 40), dtype=np.uint8)
+        first[10:14, 8:24] = 1
+        second[10:14, 8:24] = 1
+        first_record = record(first, 0.9)
+        second_record = record(second, 0.7)
+        first_record["mask_origin"] = [100, 100]
+        second_record["mask_origin"] = [112, 100]
+        first_record["bbox_xyxy"] = [
+            value + 100 for value in first_record["bbox_xyxy"]
+        ]
+        second_record["bbox_xyxy"] = [
+            value + (112 if index % 2 == 0 else 100)
+            for index, value in enumerate(second_record["bbox_xyxy"])
+        ]
+
+        merged = stitch_mask_records([first_record, second_record])
+
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["source_count"], 2)
+        self.assertEqual(merged[0]["mask_origin"], [100, 100])
+        self.assertEqual(merged[0]["bbox_xyxy"], [108.0, 110.0, 136.0, 114.0])
+        self.assertLess(merged[0]["mask"].size, first.size + second.size)
+
+    def test_spalling_rebar_edge_crack_becomes_consolidated_rebar(self) -> None:
+        image = np.full((100, 200, 3), 120, dtype=np.uint8)
+        image[40:60, 25:175] = (30, 80, 150)
+
+        spalling_mask = np.zeros((100, 200), dtype=np.uint8)
+        spalling_mask[10:90, 10:190] = 1
+        crack_mask = np.zeros((100, 200), dtype=np.uint8)
+        crack_mask[42:48, 20:180] = 1
+        rebar_mask = np.zeros((100, 200), dtype=np.uint8)
+        rebar_mask[70:88, 95:105] = 1
+
+        spalling = record(spalling_mask, 0.8)
+        spalling["class_key"] = "spalling"
+        crack = record(crack_mask, 0.4)
+        rebar = record(rebar_mask, 0.3)
+        rebar["class_key"] = "exposed_rebar"
+
+        refined = refine_rebar_edge_cracks([spalling, crack, rebar], image)
+
+        self.assertEqual(len(refined), 2)
+        self.assertEqual(
+            sorted(item["class_key"] for item in refined),
+            ["exposed_rebar", "spalling"],
+        )
+        exposed = next(item for item in refined if item["class_key"] == "exposed_rebar")
+        self.assertEqual(exposed["postprocess_rule"], "spalling_rebar_edge")
+        self.assertEqual(exposed["reclassified_crack_count"], 1)
+        self.assertGreater(exposed["mask_area_px"], int(crack_mask.sum()))
+        self.assertGreater(int(exposed["mask"][73, 100]), 0)
+
+    def test_crack_without_rebar_context_is_preserved(self) -> None:
+        image = np.full((100, 200, 3), 120, dtype=np.uint8)
+        image[40:60, 25:175] = (30, 80, 150)
+        spalling_mask = np.zeros((100, 200), dtype=np.uint8)
+        spalling_mask[10:90, 10:190] = 1
+        crack_mask = np.zeros((100, 200), dtype=np.uint8)
+        crack_mask[42:48, 20:180] = 1
+        spalling = record(spalling_mask, 0.8)
+        spalling["class_key"] = "spalling"
+
+        refined = refine_rebar_edge_cracks([spalling, record(crack_mask, 0.4)], image)
+
+        self.assertEqual(len(refined), 2)
+        self.assertEqual(sum(item["class_key"] == "crack" for item in refined), 1)
+
+    def test_grey_crack_inside_rebar_context_is_preserved(self) -> None:
+        image = np.full((100, 200, 3), 120, dtype=np.uint8)
+        spalling_mask = np.zeros((100, 200), dtype=np.uint8)
+        spalling_mask[10:90, 10:190] = 1
+        crack_mask = np.zeros((100, 200), dtype=np.uint8)
+        crack_mask[42:48, 20:180] = 1
+        rebar_mask = np.zeros((100, 200), dtype=np.uint8)
+        rebar_mask[70:88, 95:105] = 1
+        spalling = record(spalling_mask, 0.8)
+        spalling["class_key"] = "spalling"
+        rebar = record(rebar_mask, 0.3)
+        rebar["class_key"] = "exposed_rebar"
+
+        refined = refine_rebar_edge_cracks(
+            [spalling, record(crack_mask, 0.4), rebar],
+            image,
+        )
+
+        self.assertEqual(len(refined), 3)
+        self.assertEqual(sum(item["class_key"] == "crack" for item in refined), 1)
 
     def test_tiled_predictions_are_mapped_and_merged(self) -> None:
         image = np.zeros((96, 96, 3), dtype=np.uint8)

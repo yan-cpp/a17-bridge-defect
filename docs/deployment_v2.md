@@ -55,11 +55,14 @@ python -m a17.deploy `
 python -m pip install -r requirements-tensorrt.txt
 ```
 
-4K 性能与输出一致性结果见 `docs/performance_matrix_4k.md`。当前 RTX 5060 Laptop GPU 上的 4K 端到端 P50 约 1.45 秒，尚未达到 200 ms 验收目标。
+4K 性能与输出一致性结果见 `docs/performance_matrix_4k.md`。最终复核中，RTX 5060 Laptop GPU 上的 TensorRT 推理与拼接 P50 为 111.26 ms；包含量化和 ROI 掩膜写盘的完整路径 P50 为 176.53 ms、P95 为 182.64 ms。本次测试已达到 200 ms 目标。
 
 ## 运行时建议
 
 - 4K 输入建议使用 `tile=1024`、`overlap=128`、`imgsz=1024`。
 - GPU 批量切片优先使用 `batch_size=4`。
+- 不建议通过增大 tile 减少切片数；更大 tile 会被缩放到固定的 `imgsz=1024`，多图测试中检出一致性明显下降。
 - 不建议使用多个 Python 线程同时调用同一个 CUDA 模型；请使用 batch 推理或独立进程。
+- TensorRT 固定 batch=4 时，必须显式向 `predict()` 传递 `batch=4`，否则 Ultralytics 会回退到逐张推理。
+- `local_roi` 掩膜需要通过 JSON 中的 `mask_origin` 映射回原图坐标。
 - 实际长度计算必须读取 `configs/calibration_v2.json`；当前 `0.42 mm/px` 是临时标定值。

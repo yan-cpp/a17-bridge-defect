@@ -1,0 +1,37 @@
+{
+  "version": "V3",
+  "created_utc": "2026-11-03T16:34:25Z",
+  "model": {
+    "path": "weights\\a17_seg_v3_frozen.pt",
+    "sha256": "5F4FC464F3FDE058984CC9F8B589276B7C0BFE93513BC1BA298A43A7CBC4F121",
+    "source": "runs\\segment\\outputs\\train\\dacl_seg_finetune_v6_long\\weights\\last.pt"
+  },
+  "training": {
+    "start_model": "weights\\a17_seg_v2_frozen.pt",
+    "epochs": 20,
+    "imgsz": 1024,
+    "batch": 2,
+    "optimizer": "AdamW",
+    "lr0": 1.5e-05,
+    "lrf": 0.05,
+    "duration_hours": 1.282
+  },
+  "validation": {
+    "data": "data\\processed\\a17_combined\\dataset.yaml",
+    "split": "val",
+    "box_map50": 0.23943117071776232,
+    "box_map50_95": 0.12311489690718265,
+    "mask_map50": 0.1835777395426106,
+    "mask_map50_95": 0.07073639466773425,
+    "mask_map50_95_per_class": [
+      0.021208312860841162,
+      0.07882787046538532,
+      0.11217300067697629
+    ]
+  },
+  "deployment": {
+    "pt": true,
+    "fp16_onnx": null,
+    "tensorrt": null
+  }
+}

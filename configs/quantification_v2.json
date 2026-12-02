@@ -1,7 +1,7 @@
 {
   "version": "V2",
   "calibration_file": "configs/calibration_v2.json",
-  "length_method": "8-connected-geodesic-skeleton",
+  "length_method": "longest-centreline-path",
   "width_statistic": "p95",
   "width_multiplier": 2.0,
   "min_area_px": 12,

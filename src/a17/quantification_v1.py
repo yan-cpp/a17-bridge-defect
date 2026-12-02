@@ -35,6 +35,8 @@ class InstanceQuantificationV1:
     area_mm2: float
     length_px: float
     length_mm: float
+    total_centerline_px: float
+    branch_length_px: float
     width_mm_p95: float
     width_mm_max: float
     skeleton_px: int
@@ -107,6 +109,8 @@ def quantify_instance(
         area_mm2=quant.area_mm2,
         length_px=quant.length_px,
         length_mm=quant.length_mm,
+        total_centerline_px=quant.total_centerline_px,
+        branch_length_px=quant.branch_length_px,
         width_mm_p95=quant.width_mm_p95,
         width_mm_max=quant.width_mm_max,
         skeleton_px=quant.skeleton_px,

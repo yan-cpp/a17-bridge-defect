@@ -10,6 +10,8 @@ from pathlib import Path
 
 import numpy as np
 from scipy import ndimage
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import dijkstra
 from skimage import measure, morphology
 
 try:
@@ -28,7 +30,9 @@ class QuantResult:
     skeleton_px: int
     connected_components: int
     length_px: float
-    skeleton_length_method: str = "8-connected-geodesic"
+    total_centerline_px: float = 0.0
+    branch_length_px: float = 0.0
+    skeleton_length_method: str = "longest-8-connected-geodesic"
 
 
 def load_binary_mask(path: Path) -> np.ndarray:
@@ -39,15 +43,17 @@ def load_binary_mask(path: Path) -> np.ndarray:
     return (array > 127).astype(np.uint8)
 
 
-def _skeleton_length_px(mask: np.ndarray) -> tuple[float, int, int]:
-    """Return weighted length, skeleton pixel count and component count.
+def _skeleton_geometry_px(mask: np.ndarray) -> tuple[float, float, int, int, int]:
+    """Return main-path length, total centreline length and audit counts.
 
-    Counting skeleton pixels underestimates diagonal paths. Count each
-    undirected 4/8-neighbour edge once, with diagonal edges weighted by
-    sqrt(2), to obtain a more accurate centre-line length.
+    The main length is the longest geodesic path in each connected crack
+    component. ``total_centerline_px`` includes side branches for auditing, but
+    is not used as the physical crack length because segmentation artifacts at
+    junctions can otherwise substantially overestimate it.
     """
     labels, num = measure.label(mask, connectivity=2, return_num=True)
-    total = 0.0
+    main_path_total = 0.0
+    centreline_total = 0.0
     skeleton_px = 0
     kept_components = 0
     directions = ((0, 1), (1, -1), (1, 0), (1, 1))
@@ -56,16 +62,71 @@ def _skeleton_length_px(mask: np.ndarray) -> tuple[float, int, int]:
         if component.sum() < 4:
             continue
         skeleton = morphology.skeletonize(component)
-        pixels = {tuple(point) for point in np.argwhere(skeleton)}
-        if not pixels:
+        coordinates = np.argwhere(skeleton)
+        if coordinates.size == 0:
             continue
         kept_components += 1
-        skeleton_px += len(pixels)
+        skeleton_px += len(coordinates)
+        pixel_index = {
+            (int(y), int(x)): position
+            for position, (y, x) in enumerate(coordinates)
+        }
+        pixels = set(pixel_index)
+        rows: list[int] = []
+        columns: list[int] = []
+        weights: list[float] = []
+        component_centreline = 0.0
         for y, x in pixels:
             for dy, dx in directions:
-                if (y + dy, x + dx) in pixels:
-                    total += sqrt(dy * dy + dx * dx)
-    return total, skeleton_px, kept_components
+                neighbour = (y + dy, x + dx)
+                if neighbour not in pixels:
+                    continue
+                # When an orthogonal connector already exists, a diagonal edge
+                # cuts the corner and under-measures the centreline. Keep
+                # diagonal edges for genuinely diagonal lines instead.
+                if (
+                    dy
+                    and dx
+                    and (
+                        (y, x + dx) in pixels
+                        or (y + dy, x) in pixels
+                    )
+                ):
+                    continue
+                edge_length = sqrt(dy * dy + dx * dx)
+                component_centreline += edge_length
+                rows.append(pixel_index[(y, x)])
+                columns.append(pixel_index[neighbour])
+                weights.append(edge_length)
+
+        centreline_total += component_centreline
+        if not rows:
+            continue
+        graph = csr_matrix(
+            (weights, (rows, columns)),
+            shape=(len(coordinates), len(coordinates)),
+        )
+        degree = np.bincount(rows, minlength=len(coordinates))
+        endpoints = np.flatnonzero(degree == 1)
+
+        if len(endpoints) > 1:
+            distances = dijkstra(
+                graph,
+                directed=False,
+                indices=endpoints,
+            )
+            finite = distances[np.isfinite(distances)]
+            diameter = float(finite.max()) if finite.size else 0.0
+        else:
+            # A closed loop has no leaf. Two farthest-point sweeps provide a
+            # stable centreline diameter and avoid returning zero.
+            first = dijkstra(graph, directed=False, indices=0)[0]
+            source = int(np.argmax(first))
+            second = dijkstra(graph, directed=False, indices=source)[0]
+            diameter = float(np.max(second)) if np.isfinite(second).any() else 0.0
+        main_path_total += diameter
+
+    return main_path_total, centreline_total, skeleton_px, kept_components
 
 
 def _robust_width_px(mask: np.ndarray) -> tuple[float, float]:
@@ -84,8 +145,19 @@ def quantify_mask(mask: np.ndarray, mm_per_pixel: float) -> QuantResult:
         raise ValueError("mm_per_pixel must be greater than zero.")
     binary = (mask > 127).astype(np.uint8) if mask.dtype == np.uint8 and mask.max() > 1 else (mask > 0).astype(np.uint8)
     if binary.sum() == 0:
-        return QuantResult(0.0, 0.0, 0.0, 0.0, mm_per_pixel, 0, 0, 0.0)
-    length_px, skeleton_px, components = _skeleton_length_px(binary)
+        return QuantResult(
+            length_mm=0.0,
+            width_mm_max=0.0,
+            width_mm_p95=0.0,
+            area_mm2=0.0,
+            scale_mm_per_pixel=mm_per_pixel,
+            skeleton_px=0,
+            connected_components=0,
+            length_px=0.0,
+            total_centerline_px=0.0,
+            branch_length_px=0.0,
+        )
+    length_px, total_centerline_px, skeleton_px, components = _skeleton_geometry_px(binary)
     width_p95, width_max = _robust_width_px(binary)
     area_px = int(binary.sum())
     return QuantResult(
@@ -97,6 +169,8 @@ def quantify_mask(mask: np.ndarray, mm_per_pixel: float) -> QuantResult:
         skeleton_px=skeleton_px,
         connected_components=components,
         length_px=length_px,
+        total_centerline_px=total_centerline_px,
+        branch_length_px=max(0.0, total_centerline_px - length_px),
     )
 
 

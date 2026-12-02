@@ -37,6 +37,8 @@ class QuantificationV1Tests(unittest.TestCase):
         self.assertEqual(result.endpoints, 2)
         self.assertAlmostEqual(result.length_px, 8.0)
         self.assertAlmostEqual(result.length_mm, 4.0)
+        self.assertAlmostEqual(result.total_centerline_px, 8.0)
+        self.assertAlmostEqual(result.branch_length_px, 0.0)
 
 
 if __name__ == "__main__":

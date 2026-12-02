@@ -23,5 +23,7 @@ if errorlevel 1 (
 )
 echo ============================================
 echo Starting A17 demo at http://127.0.0.1:8765
-"%PY%" -m a17.demo_server --model weights/a17_seg_v2_frozen.pt --port 8765
+set "MODEL=weights\a17_seg_v3_frozen.pt"
+if exist "weights\a17_seg_v3_frozen.engine" set "MODEL=weights\a17_seg_v3_frozen.engine"
+"%PY%" -m a17.demo_server --model "%MODEL%" --calibration configs/calibration_v2.json --port 8765
 pause
